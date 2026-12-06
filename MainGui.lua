@@ -1398,7 +1398,7 @@ __modules["features/character"] = function()
 end
 
 __modules["features/combat"] = function()
-    -- Combat features: Aimbot, Targeting Filters, FOV Circle, Autoshoot, Auto Escape
+    -- External-style Combat suite: Mouse/Camera Aimbot, Velocity Prediction, FOV & Snapline, Triggerbot, and Hitbox Expander
 
     local Env        = __require("core/env")
     local Themes     = __require("ui/themes")
@@ -1411,6 +1411,7 @@ __modules["features/combat"] = function()
     local RUN     = Env.RUN
     local Players = Env.Players
     local SG      = Env.SG
+    local C       = Themes.C
     local mkF     = Primitives.mkF
     local rnd     = Primitives.rnd
     local strk    = Primitives.strk
@@ -1419,33 +1420,66 @@ __modules["features/combat"] = function()
 
     function Combat.Mount(scroll)
         local aimbotOn           = false
-        local aimTargetPlayers   = false
+        local aimMethod          = "Camera CFrame"
+        local aimKeyMode         = "Right Mouse"
+        local aimTargetPlayers   = true
         local aimTargetMonsters  = false
         local aimPart            = "Head"
+        local aimPriority        = "Crosshair"
+        local stickyTarget       = true
         local aimSmoothness      = 1
-        local aimUseFOV          = false
+        local predictionOn       = false
+        local predictionFactor   = 0.12
+
+        local aimUseFOV          = true
         local aimFOVRadius       = 150
         local aimShowFOV         = false
+        local targetSnaplineOn   = false
         local aimWallCheck       = false
         local aimTeamCheck       = false
-        local aimHoldKey         = false
-        local autoEscapeOnDamage = false
 
-        local autoshootOn        = false
-        local autoshootDelay     = 0.1
+        local triggerbotOn       = false
+        local triggerMode        = "Crosshair Raycast"
+        local triggerDelaySec    = 0.08
         local lastShotTime       = 0
         local lastAmmoWarnTime   = 0
+        local warnedMouseMove    = false
 
+        local hitboxOn           = false
+        local hitboxPartName     = "HumanoidRootPart"
+        local hitboxSize         = 6
+        local hitboxTrans        = 0.6
+        local hitboxCache        = {} -- [BasePart] = { Size, Transparency, CanCollide, Massless }
+
+        local autoEscapeOnDamage = false
         local currentTarget      = nil
         local combatLoopConn     = nil
+        local hitboxLoopConn     = nil
         local lpHealthConn       = nil
 
+        -- ── FOV Circle & Target Snapline HUD ─────────────────────────
         local fovGuiCircle = mkF(SG, UDim2.new(0, 300, 0, 300), UDim2.new(0.5, -150, 0.5, -150), "Accent", "FOVCircleGui", 80)
         fovGuiCircle.BackgroundTransparency = 1
         fovGuiCircle.Visible = false
         rnd(fovGuiCircle, 150)
         local fovStrk = strk(fovGuiCircle, "AccentBrt", 1.5)
         fovStrk.Transparency = 0.25
+
+        local snapLine = Instance.new("Frame")
+        snapLine.Name = "BstlarTargetSnapline"
+        snapLine.AnchorPoint = Vector2.new(0.5, 0.5)
+        snapLine.BorderSizePixel = 0
+        snapLine.BackgroundColor3 = C.AccentBrt
+        snapLine.BackgroundTransparency = 0.15
+        snapLine.Visible = false
+        snapLine.ZIndex = 79
+        snapLine.Parent = SG
+
+        Themes.OnChange(function()
+            if snapLine and snapLine.Parent then
+                snapLine.BackgroundColor3 = C.AccentBrt
+            end
+        end)
 
         local function updateFOVCircle()
             if aimShowFOV then
@@ -1459,11 +1493,73 @@ __modules["features/combat"] = function()
             end
         end
 
+        local function isAimKeyDown()
+            if aimKeyMode == "Always On" then
+                return true
+            elseif aimKeyMode == "Right Mouse" then
+                return UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton2)
+            elseif aimKeyMode == "Left Alt" then
+                return UIS:IsKeyDown(Enum.KeyCode.LeftAlt)
+            elseif aimKeyMode == "Left Shift" then
+                return UIS:IsKeyDown(Enum.KeyCode.LeftShift)
+            elseif aimKeyMode == "E" then
+                return UIS:IsKeyDown(Enum.KeyCode.E)
+            elseif aimKeyMode == "Q" then
+                return UIS:IsKeyDown(Enum.KeyCode.Q)
+            elseif aimKeyMode == "X" then
+                return UIS:IsKeyDown(Enum.KeyCode.X)
+            end
+            return false
+        end
+
+        local function getPredictedPosition(targetPart)
+            local pos = targetPart.Position
+            if not predictionOn then return pos end
+            local char = targetPart.Parent
+            local root = (char and (char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart)) or targetPart
+            local vel = Vector3.new()
+            pcall(function() vel = root.AssemblyLinearVelocity end)
+            if vel.Magnitude == 0 then
+                pcall(function() vel = root.Velocity end)
+            end
+            return pos + vel * predictionFactor
+        end
+
+        local function resolveAimPart(char)
+            return char:FindFirstChild(aimPart)
+                or (aimPart == "Torso" and char:FindFirstChild("UpperTorso"))
+                or char:FindFirstChild("Head")
+                or char:FindFirstChild("HumanoidRootPart")
+                or char.PrimaryPart
+                or char:FindFirstChildWhichIsA("BasePart")
+        end
+
+        local function hasLineOfSight(camera, targetPart, char)
+            local origin = camera.CFrame.Position
+            local dir = targetPart.Position - origin
+            local params = RaycastParams.new()
+            params.FilterType = Enum.RaycastFilterType.Exclude
+            local lp = Players.LocalPlayer
+            params.FilterDescendantsInstances = lp and lp.Character and { lp.Character } or {}
+            local res = workspace:Raycast(origin, dir, params)
+            return not res or res.Instance:IsDescendantOf(char)
+        end
+
         local function isTargetValid(targetPart)
             if not targetPart or not targetPart.Parent then return false end
             local char = targetPart.Parent
             local hum = char:FindFirstChildOfClass("Humanoid")
             if hum and hum.Health <= 0 then return false end
+
+            local lp = Players.LocalPlayer
+            local plr = Players:GetPlayerFromCharacter(char)
+            if plr then
+                if plr == lp then return false end
+                if not aimTargetPlayers then return false end
+                if aimTeamCheck and lp and lp.Team and plr.Team and lp.Team == plr.Team then return false end
+            elseif not aimTargetMonsters then
+                return false
+            end
 
             local camera = workspace.CurrentCamera
             if not camera then return false end
@@ -1476,24 +1572,15 @@ __modules["features/combat"] = function()
                 if dist > aimFOVRadius then return false end
             end
 
-            if aimWallCheck then
-                local origin = camera.CFrame.Position
-                local dir = targetPart.Position - origin
-                local params = RaycastParams.new()
-                params.FilterType = Enum.RaycastFilterType.Exclude
-                local lp = Players.LocalPlayer
-                params.FilterDescendantsInstances = lp and lp.Character and { lp.Character } or {}
-                local rayResult = workspace:Raycast(origin, dir, params)
-                if rayResult and not rayResult.Instance:IsDescendantOf(char) then
-                    return false
-                end
+            if aimWallCheck and not hasLineOfSight(camera, targetPart, char) then
+                return false
             end
 
             return true
         end
 
-        local function getClosestTarget()
-            if currentTarget and isTargetValid(currentTarget) then
+        local function getBestTarget()
+            if stickyTarget and currentTarget and isTargetValid(currentTarget) then
                 return currentTarget
             end
 
@@ -1501,16 +1588,15 @@ __modules["features/combat"] = function()
             if not camera then return nil end
 
             local mousePos = UIS:GetMouseLocation()
-            local closestTargetPart = nil
-            local shortestDist = aimUseFOV and aimFOVRadius or math.huge
             local lp = Players.LocalPlayer
             local lChar = lp and lp.Character
+            local lRoot = lChar and (lChar:FindFirstChild("HumanoidRootPart") or lChar.PrimaryPart)
 
             local candidates = {}
             if aimTargetPlayers then
                 for _, p in ipairs(Players:GetPlayers()) do
                     if p ~= lp and p.Character then
-                        if not (aimTeamCheck and lp.Team and p.Team and lp.Team == p.Team) then
+                        if not (aimTeamCheck and lp and lp.Team and p.Team and lp.Team == p.Team) then
                             table.insert(candidates, p.Character)
                         end
                     end
@@ -1525,44 +1611,45 @@ __modules["features/combat"] = function()
                 end
             end
 
+            local bestPart  = nil
+            local bestScore = math.huge
+
             for _, char in ipairs(candidates) do
                 local hum = char:FindFirstChildOfClass("Humanoid")
                 if hum and hum.Health <= 0 then continue end
 
-                local targetPart = char:FindFirstChild(aimPart)
-                    or char.PrimaryPart
-                    or char:FindFirstChild("Head")
-                    or char:FindFirstChild("HumanoidRootPart")
-                    or char:FindFirstChildWhichIsA("BasePart")
+                local targetPart = resolveAimPart(char)
+                if not targetPart then continue end
 
-                if targetPart then
-                    local screenPos, onScreen = camera:WorldToViewportPoint(targetPart.Position)
-                    if onScreen then
-                        local distToMouse = (Vector2.new(screenPos.X, screenPos.Y) - mousePos).Magnitude
-                        if distToMouse <= shortestDist then
-                            if aimWallCheck then
-                                local origin = camera.CFrame.Position
-                                local dir = targetPart.Position - origin
-                                local params = RaycastParams.new()
-                                params.FilterType = Enum.RaycastFilterType.Exclude
-                                params.FilterDescendantsInstances = lChar and { lChar } or {}
-                                local rayResult = workspace:Raycast(origin, dir, params)
-                                if rayResult and not rayResult.Instance:IsDescendantOf(char) then
-                                    continue
-                                end
-                            end
-                            shortestDist = distToMouse
-                            closestTargetPart = targetPart
-                        end
-                    end
+                local screenPos, onScreen = camera:WorldToViewportPoint(targetPart.Position)
+                if not onScreen then continue end
+
+                local fovDist = (Vector2.new(screenPos.X, screenPos.Y) - mousePos).Magnitude
+                if aimUseFOV and fovDist > aimFOVRadius then continue end
+
+                if aimWallCheck and not hasLineOfSight(camera, targetPart, char) then
+                    continue
+                end
+
+                local score = fovDist
+                if aimPriority == "Distance" then
+                    score = lRoot and (targetPart.Position - lRoot.Position).Magnitude or (targetPart.Position - camera.CFrame.Position).Magnitude
+                elseif aimPriority == "Lowest HP" then
+                    score = hum and hum.Health or 999999
+                end
+
+                if score < bestScore then
+                    bestScore = score
+                    bestPart = targetPart
                 end
             end
-            return closestTargetPart
+
+            return bestPart
         end
 
         local function triggerShoot()
             local now = tick()
-            if now - lastShotTime < autoshootDelay then return end
+            if now - lastShotTime < triggerDelaySec then return end
             lastShotTime = now
 
             local lp = Players.LocalPlayer
@@ -1581,7 +1668,7 @@ __modules["features/combat"] = function()
                     if ammo and type(ammo.Value) == "number" and ammo.Value <= 0 then
                         if now - lastAmmoWarnTime > 5 then
                             lastAmmoWarnTime = now
-                            Toast.Notify("Combat", "Your equipped tool is out of ammo!", "warning", 3)
+                            Toast.Notify("Combat", "Equipped tool is out of ammo!", "warning", 3)
                         end
                     end
                     pcall(function() tool:Activate() end)
@@ -1596,23 +1683,65 @@ __modules["features/combat"] = function()
             end)
         end
 
+        local function updateSnapline(targetPos)
+            if not targetSnaplineOn or not targetPos then
+                snapLine.Visible = false
+                return
+            end
+            local camera = workspace.CurrentCamera
+            if not camera then snapLine.Visible = false; return end
+            local scr, onScr = camera:WorldToViewportPoint(targetPos)
+            if not onScr then snapLine.Visible = false; return end
+
+            local origin = UIS:GetMouseLocation()
+            local dest   = Vector2.new(scr.X, scr.Y)
+            local delta  = dest - origin
+            local mid    = (origin + dest) * 0.5
+            snapLine.Visible  = true
+            snapLine.Size     = UDim2.new(0, delta.Magnitude, 0, 1.5)
+            snapLine.Position = UDim2.new(0, mid.X, 0, mid.Y)
+            snapLine.Rotation = math.deg(math.atan2(delta.Y, delta.X))
+        end
+
         local function updateCombatLoop(dt)
             updateFOVCircle()
 
+            local aimPos = nil
             if aimbotOn then
-                if aimHoldKey and not UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton2) then
+                if not isAimKeyDown() then
                     currentTarget = nil
                 else
-                    currentTarget = getClosestTarget()
+                    currentTarget = getBestTarget()
                     if currentTarget then
                         local camera = workspace.CurrentCamera
                         if camera then
-                            local targetCFrame = CFrame.new(camera.CFrame.Position, currentTarget.Position)
-                            if aimSmoothness <= 1 then
-                                camera.CFrame = targetCFrame
+                            aimPos = getPredictedPosition(currentTarget)
+                            if aimMethod == "Mouse (mousemoverel)" then
+                                if mousemoverel then
+                                    local scr, onScr = camera:WorldToViewportPoint(aimPos)
+                                    if onScr then
+                                        local mousePos = UIS:GetMouseLocation()
+                                        local smoothDiv = math.max(1, aimSmoothness * 0.25)
+                                        local dx = (scr.X - mousePos.X) / smoothDiv
+                                        local dy = (scr.Y - mousePos.Y) / smoothDiv
+                                        pcall(mousemoverel, dx, dy)
+                                    end
+                                else
+                                    if not warnedMouseMove then
+                                        warnedMouseMove = true
+                                        Toast.Notify("Combat", "mousemoverel unavailable — falling back to Camera CFrame.", "warning", 3)
+                                    end
+                                    local targetCF = CFrame.new(camera.CFrame.Position, aimPos)
+                                    camera.CFrame = aimSmoothness <= 1 and targetCF or camera.CFrame:Lerp(targetCF, math.clamp((dt or 0.016) * (101 - aimSmoothness) * 0.5, 0.01, 1))
+                                end
                             else
-                                local alpha = math.clamp((dt or 0.016) * (101 - aimSmoothness) * 0.5, 0.01, 1)
-                                camera.CFrame = camera.CFrame:Lerp(targetCFrame, alpha)
+                                local targetCF = CFrame.new(camera.CFrame.Position, aimPos)
+                                if aimSmoothness <= 1 then
+                                    camera.CFrame = targetCF
+                                else
+                                    local alpha = math.clamp((dt or 0.016) * (101 - aimSmoothness) * 0.5, 0.01, 1)
+                                    camera.CFrame = camera.CFrame:Lerp(targetCF, alpha)
+                                end
                             end
                         end
                     end
@@ -1621,29 +1750,92 @@ __modules["features/combat"] = function()
                 currentTarget = nil
             end
 
-            if autoshootOn then
-                if currentTarget then
-                    triggerShoot()
+            updateSnapline(aimPos)
+
+            if triggerbotOn then
+                if triggerMode == "Aimbot Lock" then
+                    if currentTarget then
+                        triggerShoot()
+                    end
                 else
                     local camera = workspace.CurrentCamera
                     if camera then
-                        local origin = camera.CFrame.Position
-                        local dir = camera.CFrame.LookVector * 1000
+                        local mousePos = UIS:GetMouseLocation()
+                        local unitRay = camera:ViewportPointToRay(mousePos.X, mousePos.Y)
                         local params = RaycastParams.new()
                         params.FilterType = Enum.RaycastFilterType.Exclude
                         local lp = Players.LocalPlayer
                         if lp and lp.Character then
                             params.FilterDescendantsInstances = { lp.Character }
                         end
-                        local res = workspace:Raycast(origin, dir, params)
+                        local res = workspace:Raycast(unitRay.Origin, unitRay.Direction * 1000, params)
                         if res and res.Instance then
                             local hitModel = res.Instance:FindFirstAncestorOfClass("Model")
                             if hitModel then
-                                local isPlr = Players:GetPlayerFromCharacter(hitModel)
-                                if (isPlr and aimTargetPlayers and isPlr ~= lp) or (aimTargetMonsters and Visuals.IsMonster(hitModel)) then
-                                    triggerShoot()
+                                local hum = hitModel:FindFirstChildOfClass("Humanoid")
+                                if not hum or hum.Health > 0 then
+                                    local isPlr = Players:GetPlayerFromCharacter(hitModel)
+                                    local teamOk = not (aimTeamCheck and isPlr and lp and lp.Team and isPlr.Team and lp.Team == isPlr.Team)
+                                    if (isPlr and aimTargetPlayers and isPlr ~= lp and teamOk) or (not isPlr and aimTargetMonsters and Visuals.IsMonster(hitModel)) then
+                                        triggerShoot()
+                                    end
                                 end
                             end
+                        end
+                    end
+                end
+            end
+        end
+
+        -- ── Hitbox Expander Loop ─────────────────────────────────────
+        local function restoreAllHitboxes()
+            for part, orig in pairs(hitboxCache) do
+                if part and part.Parent then
+                    pcall(function()
+                        part.Size         = orig.Size
+                        part.Transparency = orig.Transparency
+                        part.CanCollide   = orig.CanCollide
+                        part.Massless     = orig.Massless
+                    end)
+                end
+            end
+            table.clear(hitboxCache)
+        end
+
+        local function updateHitboxes()
+            if not hitboxOn or Env.IsUnloaded() then return end
+            local lp = Players.LocalPlayer
+            for _, p in ipairs(Players:GetPlayers()) do
+                if p ~= lp and p.Character then
+                    local skipTeam = aimTeamCheck and lp and lp.Team and p.Team and lp.Team == p.Team
+                    local part = p.Character:FindFirstChild(hitboxPartName) or p.Character:FindFirstChild("HumanoidRootPart")
+                    if part and part:IsA("BasePart") then
+                        if skipTeam then
+                            local orig = hitboxCache[part]
+                            if orig then
+                                pcall(function()
+                                    part.Size         = orig.Size
+                                    part.Transparency = orig.Transparency
+                                    part.CanCollide   = orig.CanCollide
+                                    part.Massless     = orig.Massless
+                                end)
+                                hitboxCache[part] = nil
+                            end
+                        else
+                            if not hitboxCache[part] then
+                                hitboxCache[part] = {
+                                    Size         = part.Size,
+                                    Transparency = part.Transparency,
+                                    CanCollide   = part.CanCollide,
+                                    Massless     = part.Massless,
+                                }
+                            end
+                            pcall(function()
+                                part.Size         = Vector3.new(hitboxSize, hitboxSize, hitboxSize)
+                                part.Transparency = hitboxTrans
+                                part.CanCollide   = false
+                                part.Massless     = true
+                            end)
                         end
                     end
                 end
@@ -1660,42 +1852,9 @@ __modules["features/combat"] = function()
 
             local lastHealth = hum.Health
             lpHealthConn = hum.HealthChanged:Connect(function(newH)
-                if newH < lastHealth then
-                    if autoEscapeOnDamage then
-                        local dest = char:GetPivot() * CFrame.new(math.random(-50, 50), 100, math.random(-50, 50))
-                        pcall(function() char:PivotTo(dest) end)
-                    end
-                    if aimbotOn then
-                        local nearest = nil
-                        local minDist = math.huge
-                        local candidates = {}
-                        if aimTargetPlayers then
-                            for _, p in ipairs(Players:GetPlayers()) do
-                                if p ~= lp and p.Character then table.insert(candidates, p.Character) end
-                            end
-                        end
-                        if aimTargetMonsters then
-                            for _, v in ipairs(workspace:GetDescendants()) do
-                                if v:IsA("Model") and not Players:GetPlayerFromCharacter(v) and Visuals.IsMonster(v) then
-                                    table.insert(candidates, v)
-                                end
-                            end
-                        end
-                        for _, c in ipairs(candidates) do
-                            local chum = c:FindFirstChildOfClass("Humanoid")
-                            if chum and chum.Health > 0 then
-                                local tp = c:FindFirstChild(aimPart) or c.PrimaryPart
-                                if tp then
-                                    local dist = (tp.Position - char:GetPivot().Position).Magnitude
-                                    if dist < minDist then
-                                        minDist = dist
-                                        nearest = tp
-                                    end
-                                end
-                            end
-                        end
-                        if nearest then currentTarget = nearest end
-                    end
+                if newH < lastHealth and autoEscapeOnDamage then
+                    local dest = char:GetPivot() * CFrame.new(math.random(-50, 50), 100, math.random(-50, 50))
+                    pcall(function() char:PivotTo(dest) end)
                 end
                 lastHealth = newH
             end)
@@ -1707,73 +1866,142 @@ __modules["features/combat"] = function()
         end
 
         local function toggleCombatLoop()
-            if aimbotOn or autoshootOn or aimShowFOV then
+            if aimbotOn or triggerbotOn or aimShowFOV then
                 if not combatLoopConn then
                     combatLoopConn = RUN.RenderStepped:Connect(updateCombatLoop)
                 end
             else
                 if combatLoopConn then combatLoopConn:Disconnect(); combatLoopConn = nil end
                 if fovGuiCircle then fovGuiCircle.Visible = false end
+                if snapLine then snapLine.Visible = false end
             end
         end
 
         Env.OnUnload(function()
             if combatLoopConn then combatLoopConn:Disconnect(); combatLoopConn = nil end
+            if hitboxLoopConn then hitboxLoopConn:Disconnect(); hitboxLoopConn = nil end
             if lpHealthConn   then lpHealthConn:Disconnect();   lpHealthConn   = nil end
+            restoreAllHitboxes()
             if fovGuiCircle   then pcall(function() fovGuiCircle:Destroy() end) end
+            if snapLine       then pcall(function() snapLine:Destroy() end) end
         end)
 
         -- ── Aimbot Controls ──────────────────────────────────────────
         Components.Section(scroll, "Aimbot")
-        Components.Toggle(scroll, "Aimbot", "Automatically aims at the closest valid target.", function(on)
+        Components.Toggle(scroll, "Aimbot", "External-style aim assist locking onto valid targets.", function(on)
             aimbotOn = on; toggleCombatLoop()
         end)
-        Components.Toggle(scroll, "Target Players", "Aimbot and Autoshoot will target other players.", function(on)
-            aimTargetPlayers = on
-        end)
-        Components.Toggle(scroll, "Target Monsters", "Aimbot and Autoshoot will target moving monsters.", function(on)
-            aimTargetMonsters = on
-        end)
-        Components.Dropdown(scroll, "Aim Part", "Which body part to lock onto.", function()
-            return { "Head", "HumanoidRootPart", "Torso" }
+        Components.Dropdown(scroll, "Aim Method", "Mouse (mousemoverel) simulates external cursor aim; Camera CFrame locks camera.", function()
+            return { "Camera CFrame", "Mouse (mousemoverel)" }
+        end, function(sel)
+            aimMethod = sel
+            warnedMouseMove = false
+        end, { Default = "Camera CFrame" })
+        Components.Dropdown(scroll, "Aim Key", "Hold key required for Aimbot activation.", function()
+            return { "Right Mouse", "Always On", "Left Alt", "Left Shift", "E", "Q", "X" }
+        end, function(sel)
+            aimKeyMode = sel
+        end, { Default = "Right Mouse" })
+        Components.Dropdown(scroll, "Aim Part", "Target bone/part to track.", function()
+            return { "Head", "HumanoidRootPart", "UpperTorso", "Torso" }
         end, function(sel)
             aimPart = sel
         end, { Default = "Head" })
-        Components.Slider(scroll, "Smoothness", "Aim smoothing. 1 = Instant, higher = smoother.", 1, 100, 1, function(v)
+        Components.Dropdown(scroll, "Target Priority", "How Aimbot ranks targets inside FOV.", function()
+            return { "Crosshair", "Distance", "Lowest HP" }
+        end, function(sel)
+            aimPriority = sel
+        end, { Default = "Crosshair" })
+        Components.Toggle(scroll, "Sticky Target", "Stay locked on current target until dead or out of FOV.", function(on)
+            stickyTarget = on
+        end, { Default = true })
+        Components.Slider(scroll, "Smoothness", "Aim smoothing. 1 = Instant snap, higher = smoother tracking.", 1, 100, 1, function(v)
             aimSmoothness = v
         end)
-        Components.Toggle(scroll, "Hold Right Click", "Only aim while holding Right Mouse Button.", function(on)
-            aimHoldKey = on
+        Components.Toggle(scroll, "Velocity Prediction", "Leads moving targets using AssemblyLinearVelocity.", function(on)
+            predictionOn = on
+        end)
+        Components.Slider(scroll, "Prediction Factor", "Lead multiplier in seconds (0.12 = 120ms lead).", 0.01, 0.30, 0.12, 0.01, function(v)
+            predictionFactor = v
         end)
 
         -- ── Targeting & FOV ──────────────────────────────────────────
         Components.Section(scroll, "Targeting & FOV")
-        Components.Toggle(scroll, "Use FOV", "Only aim at targets within the FOV circle.", function(on)
-            aimUseFOV = on
+        Components.Toggle(scroll, "Target Players", "Allow Aimbot and Triggerbot to target players.", function(on)
+            aimTargetPlayers = on
+        end, { Default = true })
+        Components.Toggle(scroll, "Target Monsters", "Allow Aimbot and Triggerbot to target moving NPCs/monsters.", function(on)
+            aimTargetMonsters = on
         end)
+        Components.Toggle(scroll, "Use FOV", "Restrict target acquisition inside the FOV radius.", function(on)
+            aimUseFOV = on
+        end, { Default = true })
         Components.Slider(scroll, "FOV Radius", "Radius of the FOV circle in pixels.", 20, 500, 150, function(v)
             aimFOVRadius = v
             updateFOVCircle()
         end)
-        Components.Toggle(scroll, "Show FOV Circle", "Draws a themed circle around the cursor.", function(on)
+        Components.Toggle(scroll, "Show FOV Circle", "Draws the FOV ring around your cursor.", function(on)
             aimShowFOV = on; toggleCombatLoop()
+        end)
+        Components.Toggle(scroll, "Target Snapline", "Draws a line from your cursor to the locked target.", function(on)
+            targetSnaplineOn = on
+            if not on and snapLine then snapLine.Visible = false end
         end)
         Components.Toggle(scroll, "Wall Check", "Only target entities with clear line of sight.", function(on)
             aimWallCheck = on
         end)
-        Components.Toggle(scroll, "Team Check", "Ignore players on your same team.", function(on)
+        Components.Toggle(scroll, "Team Check", "Ignore players on your team across Aimbot, Triggerbot, and Hitboxes.", function(on)
             aimTeamCheck = on
         end)
 
-        -- ── Automation ───────────────────────────────────────────────
-        Components.Section(scroll, "Automation")
-        Components.Toggle(scroll, "Autoshoot", "Automatically clicks or activates tool when on target.", function(on)
-            autoshootOn = on; toggleCombatLoop()
+        -- ── Triggerbot ───────────────────────────────────────────────
+        Components.Section(scroll, "Triggerbot")
+        Components.Toggle(scroll, "Triggerbot", "Automatically fires when crosshair hovers a valid target.", function(on)
+            triggerbotOn = on; toggleCombatLoop()
         end)
-        Components.Slider(scroll, "Shoot Delay", "Delay between shots (10 = 0.1s).", 1, 50, 10, function(v)
-            autoshootDelay = v / 100
+        Components.Dropdown(scroll, "Trigger Mode", "Crosshair Raycast fires on cursor hover; Aimbot Lock fires while locked.", function()
+            return { "Crosshair Raycast", "Aimbot Lock" }
+        end, function(sel)
+            triggerMode = sel
+        end, { Default = "Crosshair Raycast" })
+        Components.Slider(scroll, "Trigger Delay (ms)", "Minimum reaction delay between shots in milliseconds.", 10, 500, 80, 5, function(v)
+            triggerDelaySec = v / 1000
         end)
-        Components.Toggle(scroll, "Auto Escape on Damage", "Teleports you away randomly when taking damage.", function(on)
+
+        -- ── Hitbox Expander ──────────────────────────────────────────
+        Components.Section(scroll, "Hitbox Expander")
+        Components.Toggle(scroll, "Hitbox Expander", "Locally expands enemy hitboxes for easier hits (restores on disable).", function(on)
+            hitboxOn = on
+            if on then
+                if hitboxLoopConn then hitboxLoopConn:Disconnect() end
+                local nextUpd = 0
+                hitboxLoopConn = RUN.Heartbeat:Connect(function()
+                    if tick() < nextUpd then return end
+                    nextUpd = tick() + 0.15
+                    updateHitboxes()
+                end)
+                updateHitboxes()
+            else
+                if hitboxLoopConn then hitboxLoopConn:Disconnect(); hitboxLoopConn = nil end
+                restoreAllHitboxes()
+            end
+        end)
+        Components.Dropdown(scroll, "Hitbox Part", "Which enemy body part to expand.", function()
+            return { "HumanoidRootPart", "Head" }
+        end, function(sel)
+            restoreAllHitboxes()
+            hitboxPartName = sel
+        end, { Default = "HumanoidRootPart" })
+        Components.Slider(scroll, "Hitbox Size", "Expanded hitbox dimensions in studs.", 2, 20, 6, 0.5, function(v)
+            hitboxSize = v
+        end)
+        Components.Slider(scroll, "Hitbox Transparency", "Visual transparency of expanded hitboxes (0 = solid, 100 = invisible).", 0, 100, 60, 5, function(v)
+            hitboxTrans = v / 100
+        end)
+
+        -- ── Survivability ────────────────────────────────────────────
+        Components.Section(scroll, "Survivability")
+        Components.Toggle(scroll, "Auto Escape on Damage", "Warps you away randomly when taking health damage.", function(on)
             autoEscapeOnDamage = on
         end)
     end
@@ -1820,6 +2048,9 @@ __modules["features/extras"] = function()
         end)
 
         Components.Section(scroll, "HUD Widgets")
+        Components.Toggle(scroll, "Watermark HUD", "Displays an external-style top bar with version, FPS, ping, and clock.", function(v)
+            Overlay.SetWatermarkEnabled(v)
+        end)
         Components.Toggle(scroll, "Keystrokes HUD", "Shows a draggable live WASD + Space key press visualizer.", function(v)
             Overlay.SetKeystrokesEnabled(v)
         end)
@@ -1917,6 +2148,39 @@ __modules["features/extras"] = function()
         Components.Button(scroll, "Reset Positions", "Center the window, reset size, and reset pill spot.", "Reset", function()
             Window.ResetPositions()
             Toast.Notify("Interface", "Window size and positions reset.", "info", 2)
+        end)
+
+        local panicEnabled = false
+        local panicKey     = Enum.KeyCode.End
+        Components.Toggle(scroll, "Enable Panic Unload Key", "Pressing the Panic Key immediately strips all ESP/loops and unloads BstlarGui.", function(v)
+            panicEnabled = v
+        end)
+        Components.Keybind(scroll, "Panic Unload Key", "Key used when Panic Unload is enabled (default: End).", Enum.KeyCode.End, function(keyCode)
+            panicKey = keyCode
+            Toast.Notify("Settings", "Panic key set to " .. keyCode.Name, "info", 2)
+        end)
+        Env.TrackConn(Env.UIS.InputBegan:Connect(function(input, gpe)
+            if not panicEnabled or gpe or Env.IsUnloaded() then return end
+            if input.UserInputType == Enum.UserInputType.Keyboard and input.KeyCode == panicKey then
+                Env.Unload()
+            end
+        end))
+
+        Components.Section(scroll, "External & Client Performance")
+
+        Components.Slider(scroll, "FPS Cap", "Set client frame rate cap using setfpscap (0 = Unlimited).", 0, 360, 0, 15, function(v)
+            if setfpscap then
+                pcall(setfpscap, v)
+            end
+        end)
+
+        Components.Button(scroll, "Uncap FPS", "Removes the Roblox 60 FPS limit via setfpscap(0).", "Uncap", function()
+            if setfpscap then
+                pcall(setfpscap, 0)
+                Toast.Notify("Performance", "FPS cap removed (setfpscap(0)).", "success", 2)
+            else
+                Toast.Notify("Performance", "setfpscap not available in this context.", "warning", 2.5)
+            end
         end)
 
         Components.Section(scroll, "Session Utilities")
@@ -2043,6 +2307,10 @@ __modules["features/movement"] = function()
         local spinSpeed           = 20
         local dashPower           = 65
         local origGravity         = workspace.Gravity
+        local freezeConn          = nil
+        local voidProtConn        = nil
+        local antiFlingConn       = nil
+        local lastSafeCFrame      = nil
 
         Env.OnUnload(function()
             if loopSpeedConn       then loopSpeedConn:Disconnect();       loopSpeedConn       = nil end
@@ -2054,6 +2322,14 @@ __modules["features/movement"] = function()
             if airPlatConn         then airPlatConn:Disconnect();         airPlatConn         = nil end
             if bhopConn            then bhopConn:Disconnect();            bhopConn            = nil end
             if spinConn            then spinConn:Disconnect();            spinConn            = nil end
+            if freezeConn          then freezeConn:Disconnect();          freezeConn          = nil end
+            if voidProtConn        then voidProtConn:Disconnect();        voidProtConn        = nil end
+            if antiFlingConn       then antiFlingConn:Disconnect();       antiFlingConn       = nil end
+            pcall(function()
+                local lp = Players.LocalPlayer
+                local hrp = lp and lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
+                if hrp then hrp.Anchored = false end
+            end)
             if airPlatPart         then pcall(function() airPlatPart:Destroy() end); airPlatPart = nil end
             pcall(function() workspace.Gravity = origGravity end)
             flying = false
@@ -2381,6 +2657,69 @@ __modules["features/movement"] = function()
                 if dir.Magnitude > 0.01 then
                     hrp.AssemblyLinearVelocity = dir.Unit * dashPower + Vector3.new(0, 18, 0)
                 end
+            end
+        end)
+
+        -- ── External Character Utilities ─────────────────────────────
+        Components.Section(scroll, "External Utilities")
+
+        Components.Toggle(scroll, "Freeze Character", "Anchors your HumanoidRootPart in mid-air (great with a keybind).", function(on)
+            local lp = Players.LocalPlayer
+            if on then
+                if freezeConn then freezeConn:Disconnect() end
+                freezeConn = RUN.Heartbeat:Connect(function()
+                    local hrp = lp and lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
+                    if hrp then hrp.Anchored = true end
+                end)
+            else
+                if freezeConn then freezeConn:Disconnect(); freezeConn = nil end
+                pcall(function()
+                    local hrp = lp and lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
+                    if hrp then hrp.Anchored = false end
+                end)
+            end
+        end)
+
+        Components.Toggle(scroll, "Void Protection", "Saves last grounded position and warps back before falling into the void.", function(on)
+            if on then
+                if voidProtConn then voidProtConn:Disconnect() end
+                voidProtConn = RUN.Heartbeat:Connect(function()
+                    local lp = Players.LocalPlayer
+                    local char = lp and lp.Character
+                    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+                    local hum = char and char:FindFirstChildOfClass("Humanoid")
+                    if not hrp or not hum or hum.Health <= 0 then return end
+
+                    if hum.FloorMaterial ~= Enum.Material.Air then
+                        lastSafeCFrame = hrp.CFrame
+                    elseif lastSafeCFrame and hrp.Position.Y <= (workspace.FallenPartsDestroyHeight + 25) then
+                        hrp.AssemblyLinearVelocity = Vector3.new()
+                        pcall(function() char:PivotTo(lastSafeCFrame + Vector3.new(0, 4, 0)) end)
+                    end
+                end)
+            else
+                if voidProtConn then voidProtConn:Disconnect(); voidProtConn = nil end
+                lastSafeCFrame = nil
+            end
+        end)
+
+        Components.Toggle(scroll, "Anti-Fling", "Disables local collision with other players' characters to prevent flinging.", function(on)
+            if on then
+                if antiFlingConn then antiFlingConn:Disconnect() end
+                antiFlingConn = RUN.Stepped:Connect(function()
+                    local lp = Players.LocalPlayer
+                    for _, p in ipairs(Players:GetPlayers()) do
+                        if p ~= lp and p.Character then
+                            for _, part in ipairs(p.Character:GetDescendants()) do
+                                if part:IsA("BasePart") and part.CanCollide then
+                                    part.CanCollide = false
+                                end
+                            end
+                        end
+                    end
+                end)
+            else
+                if antiFlingConn then antiFlingConn:Disconnect(); antiFlingConn = nil end
             end
         end)
     end
@@ -3184,17 +3523,28 @@ __modules["features/visuals"] = function()
             espMaxDist = v
         end)
 
-        -- ── 2D Screen-Space ESP (Boxes, Health Bars, Tracers, Head Dots, Offscreen Arrows) ──
-        Components.Section(scroll, "2D Screen-Space ESP")
+        -- ── 2D Screen-Space & 3D Overlay ESP ─────────────────────────
+        Components.Section(scroll, "2D Overlay ESP")
 
-        local box2DOn      = false
-        local healthBarOn  = false
-        local tracersOn    = false
-        local headDotOn    = false
-        local offscreenOn  = false
-        local esp2dPlrs    = true
-        local esp2dMobs    = false
-        local tracerOrigin = "Bottom" -- Bottom, Center, Mouse
+        local box2DOn        = false
+        local boxStyle       = "Corner Box" -- Full Box, Corner Box
+        local boxFillOn      = false
+        local box3DOn        = false
+        local box3DStyle     = "Full 3D" -- Full 3D, 3D Corners
+        local box3DFit       = "Dynamic (Model)" -- Dynamic (Model), Static (Root)
+        local box3DOutlineOn = true
+        local box3DThick     = 1.5
+        local box3DTrans     = 0
+        local healthBarOn    = false
+        local nameTag2DOn    = false
+        local toolTag2DOn    = false
+        local tracersOn      = false
+        local headDotOn      = false
+        local offscreenOn    = false
+        local esp2dPlrs      = true
+        local esp2dMobs      = false
+        local esp2dTeamCheck = false
+        local tracerOrigin   = "Bottom" -- Bottom, Center, Mouse
 
         local Overlay2D = Instance.new("Frame")
         Overlay2D.Name = "Bstlar2DESP"
@@ -3214,6 +3564,7 @@ __modules["features/visuals"] = function()
 
             local box = Instance.new("Frame")
             box.Name = "Box_" .. idx
+            box.BackgroundColor3 = ESP_COLOR_PLAYER
             box.BackgroundTransparency = 1
             box.BorderSizePixel = 0
             box.Visible = false
@@ -3222,6 +3573,18 @@ __modules["features/visuals"] = function()
             local boxStrk = Instance.new("UIStroke", box)
             boxStrk.Thickness = 1.4
             boxStrk.Color = ESP_COLOR_PLAYER
+
+            local corners = {}
+            for c = 1, 8 do
+                local seg = Instance.new("Frame")
+                seg.Name = "Corner_" .. idx .. "_" .. c
+                seg.BorderSizePixel = 0
+                seg.BackgroundColor3 = ESP_COLOR_PLAYER
+                seg.Visible = false
+                seg.ZIndex = 37
+                seg.Parent = Overlay2D
+                corners[c] = seg
+            end
 
             local hpBg = Instance.new("Frame")
             hpBg.Name = "HPBg_" .. idx
@@ -3240,6 +3603,34 @@ __modules["features/visuals"] = function()
             hpFill.BorderSizePixel = 0
             hpFill.ZIndex = 37
             hpFill.Parent = hpBg
+
+            local nameTag = Instance.new("TextLabel")
+            nameTag.Name = "Name2D_" .. idx
+            nameTag.BackgroundTransparency = 1
+            nameTag.Size = UDim2.new(0, 180, 0, 14)
+            nameTag.Text = ""
+            nameTag.TextSize = 11
+            nameTag.Font = Enum.Font.GothamBold
+            nameTag.TextColor3 = Color3.fromRGB(245, 245, 255)
+            nameTag.TextStrokeTransparency = 0.25
+            nameTag.TextXAlignment = Enum.TextXAlignment.Center
+            nameTag.Visible = false
+            nameTag.ZIndex = 38
+            nameTag.Parent = Overlay2D
+
+            local toolTag = Instance.new("TextLabel")
+            toolTag.Name = "Tool2D_" .. idx
+            toolTag.BackgroundTransparency = 1
+            toolTag.Size = UDim2.new(0, 180, 0, 12)
+            toolTag.Text = ""
+            toolTag.TextSize = 10
+            toolTag.Font = Enum.Font.GothamMedium
+            toolTag.TextColor3 = Color3.fromRGB(190, 210, 255)
+            toolTag.TextStrokeTransparency = 0.25
+            toolTag.TextXAlignment = Enum.TextXAlignment.Center
+            toolTag.Visible = false
+            toolTag.ZIndex = 38
+            toolTag.Parent = Overlay2D
 
             local tracer = Instance.new("Frame")
             tracer.Name = "Tracer_" .. idx
@@ -3283,8 +3674,11 @@ __modules["features/visuals"] = function()
             slot = {
                 box     = box,
                 boxStrk = boxStrk,
+                corners = corners,
                 hpBg    = hpBg,
                 hpFill  = hpFill,
+                nameTag = nameTag,
+                toolTag = toolTag,
                 tracer  = tracer,
                 headDot = headDot,
                 arrow   = arrow,
@@ -3294,17 +3688,209 @@ __modules["features/visuals"] = function()
             return slot
         end
 
+        local function hide3DLines(slot)
+            if not slot.lines3D then return end
+            for _, l in ipairs(slot.lines3D) do
+                l.Visible = false
+            end
+        end
+
+        local function ensure3DLines(slot, idx)
+            if slot.lines3D then return slot.lines3D, slot.strokes3D end
+            local lines = {}
+            local strokes = {}
+            for e = 1, 24 do
+                local line = Instance.new("Frame")
+                line.Name = "Box3D_" .. idx .. "_" .. e
+                line.AnchorPoint = Vector2.new(0.5, 0.5)
+                line.BorderSizePixel = 0
+                line.BackgroundColor3 = ESP_COLOR_PLAYER
+                line.BackgroundTransparency = box3DTrans
+                line.Visible = false
+                line.ZIndex = 36
+                line.Parent = Overlay2D
+
+                local ls = Instance.new("UIStroke")
+                ls.Thickness = 0.9
+                ls.Color = Color3.fromRGB(0, 0, 0)
+                ls.Transparency = box3DOutlineOn and 0.35 or 1
+                ls.Parent = line
+
+                lines[e] = line
+                strokes[e] = ls
+            end
+            slot.lines3D = lines
+            slot.strokes3D = strokes
+            return lines, strokes
+        end
+
         local function hide2DSlot(slot)
             slot.box.Visible     = false
+            for _, c in ipairs(slot.corners) do c.Visible = false end
+            hide3DLines(slot)
             slot.hpBg.Visible    = false
+            slot.nameTag.Visible = false
+            slot.toolTag.Visible = false
             slot.tracer.Visible  = false
             slot.headDot.Visible = false
             slot.arrow.Visible   = false
         end
 
+        local BOX3D_EDGES = {
+            { 1, 2 }, { 2, 3 }, { 3, 4 }, { 4, 1 },
+            { 5, 6 }, { 6, 7 }, { 7, 8 }, { 8, 5 },
+            { 1, 5 }, { 2, 6 }, { 3, 7 }, { 4, 8 },
+        }
+        local NEAR_CLIP_Z = -0.1
+        local camCornersBuf = {}
+
+        local function clip2DSegment(x1, y1, x2, y2, minX, minY, maxX, maxY)
+            local dx = x2 - x1
+            local dy = y2 - y1
+            local t0, t1 = 0, 1
+
+            local function clipEdge(p, q)
+                if p == 0 then return q >= 0 end
+                local r = q / p
+                if p < 0 then
+                    if r > t1 then return false end
+                    if r > t0 then t0 = r end
+                else
+                    if r < t0 then return false end
+                    if r < t1 then t1 = r end
+                end
+                return true
+            end
+
+            if not clipEdge(-dx, x1 - minX) then return nil end
+            if not clipEdge( dx, maxX - x1) then return nil end
+            if not clipEdge(-dy, y1 - minY) then return nil end
+            if not clipEdge( dy, maxY - y1) then return nil end
+
+            return x1 + t0 * dx, y1 + t0 * dy, x1 + t1 * dx, y1 + t1 * dy
+        end
+
+        local function draw3DSegment(cam, camCF, vp, aCam, bCam, line, stroke, col, outlineTrans)
+            local az, bz = aCam.Z, bCam.Z
+            if az > NEAR_CLIP_Z and bz > NEAR_CLIP_Z then
+                line.Visible = false
+                return
+            end
+            if az > NEAR_CLIP_Z then
+                local t = (NEAR_CLIP_Z - az) / (bz - az)
+                aCam = aCam + (bCam - aCam) * t
+            elseif bz > NEAR_CLIP_Z then
+                local t = (NEAR_CLIP_Z - bz) / (az - bz)
+                bCam = bCam + (aCam - bCam) * t
+            end
+
+            local p1 = cam:WorldToViewportPoint(camCF:PointToWorldSpace(aCam))
+            local p2 = cam:WorldToViewportPoint(camCF:PointToWorldSpace(bCam))
+
+            local cx1, cy1, cx2, cy2 = clip2DSegment(p1.X, p1.Y, p2.X, p2.Y, -12, -12, vp.X + 12, vp.Y + 12)
+            if not cx1 then
+                line.Visible = false
+                return
+            end
+
+            local dx = cx2 - cx1
+            local dy = cy2 - cy1
+            local len = math.sqrt(dx * dx + dy * dy)
+            if len < 0.5 then
+                line.Visible = false
+                return
+            end
+
+            line.Visible = true
+            line.Size = UDim2.new(0, len + box3DThick * 0.35, 0, box3DThick)
+            line.Position = UDim2.new(0, (cx1 + cx2) * 0.5, 0, (cy1 + cy2) * 0.5)
+            line.Rotation = math.deg(math.atan2(dy, dx))
+            line.BackgroundColor3 = col
+            line.BackgroundTransparency = box3DTrans
+            stroke.Transparency = outlineTrans
+        end
+
+        local function get3DBoxTransform(model, hrp, hum, head, isMonster)
+            if box3DFit == "Static (Root)" and not isMonster then
+                local pos = hrp.Position
+                local look = hrp.CFrame.LookVector
+                local flatLook = Vector3.new(look.X, 0, look.Z)
+                local topOffset = head and (head.Position.Y + head.Size.Y * 0.5 - pos.Y + 0.15) or 2.6
+                local botOffset = (hum and hum.HipHeight > 0) and -(hrp.Size.Y * 0.5 + hum.HipHeight) or -3.0
+                local centerY = (topOffset + botOffset) * 0.5
+                local height = math.max(topOffset - botOffset, 2.5)
+                local centerPos = pos + Vector3.new(0, centerY, 0)
+                local cf
+                if flatLook.Magnitude > 1e-3 then
+                    cf = CFrame.lookAt(centerPos, centerPos + flatLook.Unit)
+                else
+                    cf = CFrame.new(centerPos) * hrp.CFrame.Rotation
+                end
+                return cf, Vector3.new(3.8, height, 2.2)
+            end
+            local ok, cf, size = pcall(function()
+                return model:GetBoundingBox()
+            end)
+            if ok and cf and size then
+                return cf, size
+            end
+            return hrp.CFrame, Vector3.new(4, 5.5, 2.5)
+        end
+
+        local function render3DBox(cam, camCF, vp, model, hrp, hum, head, isMonster, slot, slotIdx, col)
+            local lines, strokes = ensure3DLines(slot, slotIdx)
+            local cf, size = get3DBoxTransform(model, hrp, hum, head, isMonster)
+            local hx, hy, hz = size.X * 0.5, size.Y * 0.5, size.Z * 0.5
+            local relCF = camCF:ToObjectSpace(cf)
+
+            camCornersBuf[1] = relCF * Vector3.new(-hx, -hy, -hz)
+            camCornersBuf[2] = relCF * Vector3.new( hx, -hy, -hz)
+            camCornersBuf[3] = relCF * Vector3.new( hx, -hy,  hz)
+            camCornersBuf[4] = relCF * Vector3.new(-hx, -hy,  hz)
+            camCornersBuf[5] = relCF * Vector3.new(-hx,  hy, -hz)
+            camCornersBuf[6] = relCF * Vector3.new( hx,  hy, -hz)
+            camCornersBuf[7] = relCF * Vector3.new( hx,  hy,  hz)
+            camCornersBuf[8] = relCF * Vector3.new(-hx,  hy,  hz)
+
+            local anyInFront = false
+            for i = 1, 8 do
+                if camCornersBuf[i].Z <= NEAR_CLIP_Z then
+                    anyInFront = true
+                    break
+                end
+            end
+            if not anyInFront then
+                hide3DLines(slot)
+                return
+            end
+
+            local outlineTrans = box3DOutlineOn and math.clamp(0.35 + box3DTrans * 0.65, 0, 1) or 1
+            if box3DStyle == "3D Corners" then
+                local k = 0.25
+                local segIdx = 0
+                for i = 1, 12 do
+                    local e = BOX3D_EDGES[i]
+                    local a = camCornersBuf[e[1]]
+                    local b = camCornersBuf[e[2]]
+                    segIdx = segIdx + 1
+                    draw3DSegment(cam, camCF, vp, a, a:Lerp(b, k), lines[segIdx], strokes[segIdx], col, outlineTrans)
+                    segIdx = segIdx + 1
+                    draw3DSegment(cam, camCF, vp, b, b:Lerp(a, k), lines[segIdx], strokes[segIdx], col, outlineTrans)
+                end
+            else
+                for i = 1, 12 do
+                    local e = BOX3D_EDGES[i]
+                    draw3DSegment(cam, camCF, vp, camCornersBuf[e[1]], camCornersBuf[e[2]], lines[i], strokes[i], col, outlineTrans)
+                end
+                for i = 13, 24 do
+                    lines[i].Visible = false
+                end
+            end
+        end
+
         local function update2DESP()
             if Env.IsUnloaded() then return end
-            local any2D = box2DOn or healthBarOn or tracersOn or headDotOn or offscreenOn
+            local any2D = box2DOn or box3DOn or healthBarOn or tracersOn or headDotOn or offscreenOn or nameTag2DOn or toolTag2DOn
             if not any2D then
                 for _, s in ipairs(pool2D) do hide2DSlot(s) end
                 return
@@ -3312,6 +3898,7 @@ __modules["features/visuals"] = function()
 
             local cam = workspace.CurrentCamera
             if not cam then return end
+            local camCF = cam.CFrame
             local vp = cam.ViewportSize
             local lp = Players.LocalPlayer
             local lChar = lp and lp.Character
@@ -3330,7 +3917,9 @@ __modules["features/visuals"] = function()
             if esp2dPlrs then
                 for _, p in ipairs(Players:GetPlayers()) do
                     if p ~= lp and p.Character then
-                        table.insert(targets, { model = p.Character, isMonster = false })
+                        if not (esp2dTeamCheck and lp and lp.Team and p.Team and lp.Team == p.Team) then
+                            table.insert(targets, { model = p.Character, isMonster = false, plr = p })
+                        end
                     end
                 end
             end
@@ -3384,12 +3973,47 @@ __modules["features/visuals"] = function()
                     local by = topScr.Y
 
                     if box2DOn then
-                        slot.box.Visible = true
-                        slot.box.Position = UDim2.new(0, bx, 0, by)
-                        slot.box.Size = UDim2.new(0, boxW, 0, boxH)
-                        slot.boxStrk.Color = col
+                        if boxStyle == "Corner Box" then
+                            slot.box.Visible = boxFillOn
+                            slot.box.Position = UDim2.new(0, bx, 0, by)
+                            slot.box.Size = UDim2.new(0, boxW, 0, boxH)
+                            slot.box.BackgroundColor3 = col
+                            slot.box.BackgroundTransparency = boxFillOn and 0.86 or 1
+                            slot.boxStrk.Transparency = 1
+
+                            local cLenW = math.max(4, math.floor(boxW * 0.28))
+                            local cLenH = math.max(4, math.floor(boxH * 0.22))
+                            local t = 1.6
+                            local cs = slot.corners
+                            -- Top-left
+                            cs[1].Size = UDim2.new(0, cLenW, 0, t); cs[1].Position = UDim2.new(0, bx, 0, by)
+                            cs[2].Size = UDim2.new(0, t, 0, cLenH); cs[2].Position = UDim2.new(0, bx, 0, by)
+                            -- Top-right
+                            cs[3].Size = UDim2.new(0, cLenW, 0, t); cs[3].Position = UDim2.new(0, bx + boxW - cLenW, 0, by)
+                            cs[4].Size = UDim2.new(0, t, 0, cLenH); cs[4].Position = UDim2.new(0, bx + boxW - t, 0, by)
+                            -- Bottom-left
+                            cs[5].Size = UDim2.new(0, cLenW, 0, t); cs[5].Position = UDim2.new(0, bx, 0, by + boxH - t)
+                            cs[6].Size = UDim2.new(0, t, 0, cLenH); cs[6].Position = UDim2.new(0, bx, 0, by + boxH - cLenH)
+                            -- Bottom-right
+                            cs[7].Size = UDim2.new(0, cLenW, 0, t); cs[7].Position = UDim2.new(0, bx + boxW - cLenW, 0, by + boxH - t)
+                            cs[8].Size = UDim2.new(0, t, 0, cLenH); cs[8].Position = UDim2.new(0, bx + boxW - t, 0, by + boxH - cLenH)
+                            for _, c in ipairs(cs) do
+                                c.BackgroundColor3 = col
+                                c.Visible = true
+                            end
+                        else
+                            for _, c in ipairs(slot.corners) do c.Visible = false end
+                            slot.box.Visible = true
+                            slot.box.Position = UDim2.new(0, bx, 0, by)
+                            slot.box.Size = UDim2.new(0, boxW, 0, boxH)
+                            slot.box.BackgroundColor3 = col
+                            slot.box.BackgroundTransparency = boxFillOn and 0.86 or 1
+                            slot.boxStrk.Transparency = 0
+                            slot.boxStrk.Color = col
+                        end
                     else
                         slot.box.Visible = false
+                        for _, c in ipairs(slot.corners) do c.Visible = false end
                     end
 
                     if healthBarOn and hum then
@@ -3402,6 +4026,29 @@ __modules["features/visuals"] = function()
                         slot.hpFill.BackgroundColor3 = Color3.fromHSV(ratio * 0.33, 0.85, 0.95)
                     else
                         slot.hpBg.Visible = false
+                    end
+
+                    if nameTag2DOn then
+                        local disp = entry.plr and entry.plr.DisplayName or model.Name
+                        slot.nameTag.Visible = true
+                        slot.nameTag.Text = string.format("%s [%.0fst]", disp, dist)
+                        slot.nameTag.Position = UDim2.new(0, rootScr.X - 90, 0, by - 16)
+                        slot.nameTag.TextColor3 = col
+                    else
+                        slot.nameTag.Visible = false
+                    end
+
+                    if toolTag2DOn then
+                        local held = model:FindFirstChildOfClass("Tool")
+                        if held then
+                            slot.toolTag.Visible = true
+                            slot.toolTag.Text = "[" .. held.Name .. "]"
+                            slot.toolTag.Position = UDim2.new(0, rootScr.X - 90, 0, by + boxH + 2)
+                        else
+                            slot.toolTag.Visible = false
+                        end
+                    else
+                        slot.toolTag.Visible = false
                     end
 
                     if tracersOn then
@@ -3432,7 +4079,10 @@ __modules["features/visuals"] = function()
                     end
                 else
                     slot.box.Visible     = false
+                    for _, c in ipairs(slot.corners) do c.Visible = false end
                     slot.hpBg.Visible    = false
+                    slot.nameTag.Visible = false
+                    slot.toolTag.Visible = false
                     slot.tracer.Visible  = false
                     slot.headDot.Visible = false
 
@@ -3452,6 +4102,12 @@ __modules["features/visuals"] = function()
                         slot.arrow.Visible = false
                     end
                 end
+
+                if box3DOn then
+                    render3DBox(cam, camCF, vp, model, hrp, hum, head, entry.isMonster, slot, used, col)
+                else
+                    hide3DLines(slot)
+                end
             end
 
             for i = used + 1, #pool2D do
@@ -3460,7 +4116,7 @@ __modules["features/visuals"] = function()
         end
 
         local function sync2DLoop()
-            local any2D = box2DOn or healthBarOn or tracersOn or headDotOn or offscreenOn
+            local any2D = box2DOn or box3DOn or healthBarOn or tracersOn or headDotOn or offscreenOn or nameTag2DOn or toolTag2DOn
             if any2D then
                 if not esp2DConn then
                     esp2DConn = RUN.RenderStepped:Connect(update2DESP)
@@ -3476,6 +4132,20 @@ __modules["features/visuals"] = function()
 
         Components.Toggle(scroll, "2D Bounding Boxes", "Draws clean 2D boxes around visible entities.", function(on)
             box2DOn = on; sync2DLoop()
+        end)
+        Components.Dropdown(scroll, "2D Box Style", "Switch between classic Corner brackets or Full outline box.", function()
+            return { "Corner Box", "Full Box" }
+        end, function(sel)
+            boxStyle = sel
+        end, { Default = "Corner Box" })
+        Components.Toggle(scroll, "2D Box Fill", "Adds a subtle translucent tint inside 2D boxes.", function(on)
+            boxFillOn = on
+        end)
+        Components.Toggle(scroll, "2D Name & Distance", "Draws entity name and distance tag above 2D boxes.", function(on)
+            nameTag2DOn = on; sync2DLoop()
+        end)
+        Components.Toggle(scroll, "2D Held Tool", "Displays the target's currently equipped tool beneath 2D boxes.", function(on)
+            toolTag2DOn = on; sync2DLoop()
         end)
         Components.Toggle(scroll, "2D Health Bars", "Draws live vertical health bars next to 2D boxes.", function(on)
             healthBarOn = on; sync2DLoop()
@@ -3494,11 +4164,40 @@ __modules["features/visuals"] = function()
         Components.Toggle(scroll, "Off-Screen Arrows", "Shows directional arrows when targets are behind you.", function(on)
             offscreenOn = on; sync2DLoop()
         end)
-        Components.Toggle(scroll, "2D ESP Include Players", "Include players in 2D Boxes, Tracers, and Arrows.", function(on)
+        Components.Toggle(scroll, "2D Team Check", "Hide teammates from 2D & 3D Overlay ESP.", function(on)
+            esp2dTeamCheck = on
+        end)
+        Components.Toggle(scroll, "2D ESP Include Players", "Include players in 2D/3D Boxes, Tracers, and Arrows.", function(on)
             esp2dPlrs = on
         end, { Default = true })
-        Components.Toggle(scroll, "2D ESP Include Monsters", "Include monsters/NPCs in 2D Boxes, Tracers, and Arrows.", function(on)
+        Components.Toggle(scroll, "2D ESP Include Monsters", "Include monsters/NPCs in 2D/3D Boxes, Tracers, and Arrows.", function(on)
             esp2dMobs = on
+        end)
+
+        -- ── 3D Bounding Boxes (External Wireframe Style) ─────────────
+        Components.Section(scroll, "3D Bounding Boxes")
+
+        Components.Toggle(scroll, "3D Bounding Boxes", "Projects external-style 3D wireframe boxes around entities.", function(on)
+            box3DOn = on; sync2DLoop()
+        end)
+        Components.Dropdown(scroll, "3D Box Style", "Switch between full 12-edge wireframe or 3D corner ticks.", function()
+            return { "Full 3D", "3D Corners" }
+        end, function(sel)
+            box3DStyle = sel
+        end, { Default = "Full 3D" })
+        Components.Dropdown(scroll, "3D Box Fit", "Dynamic wraps model bounds; Static locks to upright root size.", function()
+            return { "Dynamic (Model)", "Static (Root)" }
+        end, function(sel)
+            box3DFit = sel
+        end, { Default = "Dynamic (Model)" })
+        Components.Toggle(scroll, "3D Box Outline", "Adds a subtle dark outline behind 3D edges for readability.", function(on)
+            box3DOutlineOn = on
+        end, { Default = true })
+        Components.Slider(scroll, "3D Box Thickness", "Stroke thickness of 3D bounding box edges in pixels.", 1, 3, 1.5, 0.5, function(v)
+            box3DThick = v
+        end)
+        Components.Slider(scroll, "3D Box Transparency", "Transparency of 3D box edges (0 = opaque, 90 = faint).", 0, 90, 0, 5, function(v)
+            box3DTrans = v / 100
         end)
 
         -- ── 2D Minimap Radar ─────────────────────────────────────────
@@ -3696,6 +4395,7 @@ __modules["ui/components"] = function()
     local Env        = __require("core/env")
     local Themes     = __require("ui/themes")
     local Primitives = __require("ui/primitives")
+    local Icons      = __require("ui/icons")
     local Overlay    = __require("ui/overlay")
 
     local UIS  = Env.UIS
@@ -4297,9 +4997,7 @@ __modules["ui/components"] = function()
             selectedVal and "Text" or "TextSub", 11, FK.Bold, "SelLbl", Enum.TextXAlignment.Left, 17)
         SelLbl.TextTruncate = Enum.TextTruncate.AtEnd
 
-        local Arrow = mkL(SelPill, "🔽",
-            UDim2.new(0, 18, 1, 0), UDim2.new(1, -20, 0, 0),
-            "AccentBrt", 11, FK.Bold, "Arr", Enum.TextXAlignment.Center, 17)
+        local Arrow = Icons.Create(SelPill, "chevron_down", 10, UDim2.new(1, -16, 0.5, -5), "AccentBrt", 17)
 
         -- Tray container placed right after Card
         local DropTray = mkF(scroll, UDim2.new(1, 0, 0, 0), nil, "SideBG", "DropCont_" .. title, 15)
@@ -4315,7 +5013,7 @@ __modules["ui/components"] = function()
         local function closeTray()
             if not isOpen then return end
             isOpen = false
-            Arrow.Text = "🔽"
+            Arrow.setIcon("chevron_down")
             closeToken = closeToken + 1
             local myTok = closeToken
             tw(selStroke, { Color = C.Border }, 0.14)
@@ -4446,7 +5144,7 @@ __modules["ui/components"] = function()
             else
                 isOpen = true
                 closeToken = closeToken + 1
-                Arrow.Text = "🔼"
+                Arrow.setIcon("chevron_up")
                 tw(selStroke, { Color = C.AccentBrt }, 0.14)
                 DropTray.Size = UDim2.new(1, 0, 0, 0)
                 DropTray.Visible = true
@@ -4635,6 +5333,256 @@ __modules["ui/components"] = function()
     end
 
     return Components
+end
+
+__modules["ui/icons"] = function()
+    -- Roblox-native vector icon builder using Frame, UICorner, and UIStroke primitives (100% theme-reactive, zero external asset dependencies)
+
+    local Themes = __require("ui/themes")
+    local C      = Themes.C
+
+    local Icons = {}
+
+    local function resolveColor(colorKeyOrColor)
+        if type(colorKeyOrColor) == "string" then
+            return C[colorKeyOrColor] or C.TextSub
+        end
+        return colorKeyOrColor or C.TextSub
+    end
+
+    local function makeBox(parent, size, pos, rot, radius, color, zIndex, fillTargets)
+        local f = Instance.new("Frame")
+        f.Size = size
+        f.Position = pos or UDim2.new(0, 0, 0, 0)
+        f.Rotation = rot or 0
+        f.BorderSizePixel = 0
+        f.BackgroundColor3 = color
+        f.ZIndex = zIndex or 15
+        f.Parent = parent
+        if radius and radius > 0 then
+            local c = Instance.new("UICorner")
+            c.CornerRadius = UDim.new(0, radius)
+            c.Parent = f
+        end
+        table.insert(fillTargets, f)
+        return f
+    end
+
+    local function makeRing(parent, size, pos, radius, thickness, color, zIndex, strokeTargets, rot)
+        local f = Instance.new("Frame")
+        f.Size = size
+        f.Position = pos or UDim2.new(0, 0, 0, 0)
+        f.Rotation = rot or 0
+        f.BackgroundTransparency = 1
+        f.BorderSizePixel = 0
+        f.ZIndex = zIndex or 15
+        f.Parent = parent
+        if radius and radius > 0 then
+            local c = Instance.new("UICorner")
+            c.CornerRadius = UDim.new(0, radius)
+            c.Parent = f
+        end
+        local s = Instance.new("UIStroke")
+        s.Thickness = thickness or 1.6
+        s.Color = color
+        s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+        s.Parent = f
+        table.insert(strokeTargets, s)
+        return f, s
+    end
+
+    local builders = {}
+
+    function builders.home(root, col, zi, fills, strokes)
+        -- Pitched roof + base frame
+        makeBox(root, UDim2.new(0, 8, 0, 2), UDim2.new(0.5, -7, 0, 4), -38, 1, col, zi, fills)
+        makeBox(root, UDim2.new(0, 8, 0, 2), UDim2.new(0.5, -1, 0, 4), 38, 1, col, zi, fills)
+        makeRing(root, UDim2.new(0, 10, 0, 8), UDim2.new(0.5, -5, 0, 7), 2, 1.5, col, zi, strokes)
+        makeBox(root, UDim2.new(0, 3, 0, 4), UDim2.new(0.5, -1.5, 0, 11), 0, 1, col, zi, fills)
+    end
+
+    function builders.movement(root, col, zi, fills)
+        -- Double forward speed chevrons (>>)
+        makeBox(root, UDim2.new(0, 6, 0, 2), UDim2.new(0, 2, 0, 5), 42, 1, col, zi, fills)
+        makeBox(root, UDim2.new(0, 6, 0, 2), UDim2.new(0, 2, 0, 9), -42, 1, col, zi, fills)
+        makeBox(root, UDim2.new(0, 6, 0, 2), UDim2.new(0, 8, 0, 5), 42, 1, col, zi, fills)
+        makeBox(root, UDim2.new(0, 6, 0, 2), UDim2.new(0, 8, 0, 9), -42, 1, col, zi, fills)
+    end
+
+    function builders.character(root, col, zi, fills, strokes)
+        -- User silhouette: head circle + rounded shoulder arc
+        makeRing(root, UDim2.new(0, 6, 0, 6), UDim2.new(0.5, -3, 0, 1), 99, 1.5, col, zi, strokes)
+        makeRing(root, UDim2.new(0, 12, 0, 6), UDim2.new(0.5, -6, 0, 9), 5, 1.5, col, zi, strokes)
+    end
+
+    function builders.visuals(root, col, zi, fills, strokes)
+        -- Eye outline + iris dot
+        makeRing(root, UDim2.new(0, 14, 0, 9), UDim2.new(0.5, -7, 0.5, -4), 9, 1.5, col, zi, strokes)
+        makeBox(root, UDim2.new(0, 4, 0, 4), UDim2.new(0.5, -2, 0.5, -2), 0, 99, col, zi, fills)
+    end
+
+    function builders.camera(root, col, zi, fills, strokes)
+        -- Viewfinder frame + lens ring + top flash
+        makeBox(root, UDim2.new(0, 6, 0, 2), UDim2.new(0.5, -3, 0, 2), 0, 1, col, zi, fills)
+        makeRing(root, UDim2.new(0, 14, 0, 10), UDim2.new(0.5, -7, 0, 4), 3, 1.5, col, zi, strokes)
+        makeRing(root, UDim2.new(0, 5, 0, 5), UDim2.new(0.5, -2.5, 0, 6.5), 99, 1.4, col, zi, strokes)
+    end
+
+    function builders.combat(root, col, zi, fills, strokes)
+        -- Precision reticle: ring + 4 cardinal ticks + center dot
+        makeRing(root, UDim2.new(0, 10, 0, 10), UDim2.new(0.5, -5, 0.5, -5), 99, 1.5, col, zi, strokes)
+        makeBox(root, UDim2.new(0, 2, 0, 4), UDim2.new(0.5, -1, 0, 0), 0, 1, col, zi, fills)
+        makeBox(root, UDim2.new(0, 2, 0, 4), UDim2.new(0.5, -1, 1, -4), 0, 1, col, zi, fills)
+        makeBox(root, UDim2.new(0, 4, 0, 2), UDim2.new(0, 0, 0.5, -1), 0, 1, col, zi, fills)
+        makeBox(root, UDim2.new(0, 4, 0, 2), UDim2.new(1, -4, 0.5, -1), 0, 1, col, zi, fills)
+        makeBox(root, UDim2.new(0, 2, 0, 2), UDim2.new(0.5, -1, 0.5, -1), 0, 99, col, zi, fills)
+    end
+
+    function builders.teleport(root, col, zi, fills, strokes)
+        -- Waypoint pin / warp diamond
+        makeRing(root, UDim2.new(0, 9, 0, 9), UDim2.new(0.5, -4.5, 0, 1), 99, 1.6, col, zi, strokes)
+        makeBox(root, UDim2.new(0, 3, 0, 3), UDim2.new(0.5, -1.5, 0, 4), 0, 99, col, zi, fills)
+        makeBox(root, UDim2.new(0, 2, 0, 5), UDim2.new(0.5, -1, 0, 10), 0, 1, col, zi, fills)
+    end
+
+    function builders.overlays(root, col, zi, fills)
+        -- 3-bar telemetry chart
+        makeBox(root, UDim2.new(0, 3, 0, 6),  UDim2.new(0, 2,  1, -7),  0, 1, col, zi, fills)
+        makeBox(root, UDim2.new(0, 3, 0, 12), UDim2.new(0, 6.5, 1, -13), 0, 1, col, zi, fills)
+        makeBox(root, UDim2.new(0, 3, 0, 9),  UDim2.new(0, 11, 1, -10), 0, 1, col, zi, fills)
+    end
+
+    function builders.themes(root, col, zi, fills, strokes)
+        -- 2x2 swatch grid
+        makeBox(root, UDim2.new(0, 5, 0, 5), UDim2.new(0, 2, 0, 2), 0, 2, col, zi, fills)
+        makeRing(root, UDim2.new(0, 5, 0, 5), UDim2.new(0, 9, 0, 2), 2, 1.4, col, zi, strokes)
+        makeRing(root, UDim2.new(0, 5, 0, 5), UDim2.new(0, 2, 0, 9), 2, 1.4, col, zi, strokes)
+        makeBox(root, UDim2.new(0, 5, 0, 5), UDim2.new(0, 9, 0, 9), 0, 2, col, zi, fills)
+    end
+
+    function builders.settings(root, col, zi, fills)
+        -- 3 horizontal slider bars with offset knobs
+        makeBox(root, UDim2.new(0, 12, 0, 1.6), UDim2.new(0.5, -6, 0, 3),  0, 1, col, zi, fills)
+        makeBox(root, UDim2.new(0, 4,  0, 4),   UDim2.new(0, 3,   0, 1.8), 0, 99, col, zi, fills)
+        makeBox(root, UDim2.new(0, 12, 0, 1.6), UDim2.new(0.5, -6, 0, 8),  0, 1, col, zi, fills)
+        makeBox(root, UDim2.new(0, 4,  0, 4),   UDim2.new(0, 9,   0, 6.8), 0, 99, col, zi, fills)
+        makeBox(root, UDim2.new(0, 12, 0, 1.6), UDim2.new(0.5, -6, 0, 13), 0, 1, col, zi, fills)
+        makeBox(root, UDim2.new(0, 4,  0, 4),   UDim2.new(0, 5,   0, 11.8), 0, 99, col, zi, fills)
+    end
+
+    function builders.search(root, col, zi, fills, strokes)
+        makeRing(root, UDim2.new(0, 9, 0, 9), UDim2.new(0, 1, 0, 1), 99, 1.6, col, zi, strokes)
+        makeBox(root, UDim2.new(0, 5, 0, 2), UDim2.new(0, 8, 0, 10), 45, 1, col, zi, fills)
+    end
+
+    function builders.close(root, col, zi, fills)
+        makeBox(root, UDim2.new(0, 11, 0, 1.8), UDim2.new(0.5, -5.5, 0.5, -0.9), 45, 1, col, zi, fills)
+        makeBox(root, UDim2.new(0, 11, 0, 1.8), UDim2.new(0.5, -5.5, 0.5, -0.9), -45, 1, col, zi, fills)
+    end
+
+    function builders.minimize(root, col, zi, fills)
+        makeBox(root, UDim2.new(0, 10, 0, 1.8), UDim2.new(0.5, -5, 0.5, -0.9), 0, 1, col, zi, fills)
+    end
+
+    function builders.resize(root, col, zi, fills)
+        makeBox(root, UDim2.new(0, 9, 0, 1.6), UDim2.new(0, 2, 0, 6), -45, 1, col, zi, fills)
+        makeBox(root, UDim2.new(0, 5, 0, 1.6), UDim2.new(0, 6, 0, 8), -45, 1, col, zi, fills)
+    end
+
+    function builders.chevron_down(root, col, zi, fills)
+        makeBox(root, UDim2.new(0, 6, 0, 1.8), UDim2.new(0.5, -5, 0.5, -1), 40, 1, col, zi, fills)
+        makeBox(root, UDim2.new(0, 6, 0, 1.8), UDim2.new(0.5, -1, 0.5, -1), -40, 1, col, zi, fills)
+    end
+
+    function builders.chevron_up(root, col, zi, fills)
+        makeBox(root, UDim2.new(0, 6, 0, 1.8), UDim2.new(0.5, -5, 0.5, -1), -40, 1, col, zi, fills)
+        makeBox(root, UDim2.new(0, 6, 0, 1.8), UDim2.new(0.5, -1, 0.5, -1), 40, 1, col, zi, fills)
+    end
+
+    function builders.chevron_right(root, col, zi, fills)
+        makeBox(root, UDim2.new(0, 6, 0, 1.8), UDim2.new(0.5, -3, 0.5, -2.6), 40, 1, col, zi, fills)
+        makeBox(root, UDim2.new(0, 6, 0, 1.8), UDim2.new(0.5, -3, 0.5, 0.8), -40, 1, col, zi, fills)
+    end
+
+    function builders.default(root, col, zi, fills)
+        makeBox(root, UDim2.new(0, 7, 0, 7), UDim2.new(0.5, -3.5, 0.5, -3.5), 45, 1, col, zi, fills)
+    end
+
+    function Icons.Has(name)
+        return type(name) == "string" and builders[name] ~= nil
+    end
+
+    function Icons.Create(parent, iconName, sizePx, pos, colorKeyOrColor, zi)
+        sizePx = sizePx or 16
+        local zIndex = zi or 15
+        local colorKey = type(colorKeyOrColor) == "string" and colorKeyOrColor or nil
+        local curColor = resolveColor(colorKeyOrColor)
+
+        local Root = Instance.new("Frame")
+        Root.Name = "Ico_" .. tostring(iconName or "default")
+        Root.Size = UDim2.new(0, sizePx, 0, sizePx)
+        Root.Position = pos or UDim2.new(0, 0, 0, 0)
+        Root.BackgroundTransparency = 1
+        Root.BorderSizePixel = 0
+        Root.ZIndex = zIndex
+        Root.Parent = parent
+
+        local fills   = {}
+        local strokes = {}
+
+        local function build(name)
+            for _, ch in ipairs(Root:GetChildren()) do
+                ch:Destroy()
+            end
+            table.clear(fills)
+            table.clear(strokes)
+            local fn = builders[name] or builders.default
+            fn(Root, curColor, zIndex, fills, strokes)
+        end
+
+        build(iconName)
+
+        local handle = {
+            root = Root,
+        }
+
+        function handle.setColor(newColorOrKey)
+            if type(newColorOrKey) == "string" then
+                colorKey = newColorOrKey
+                curColor = C[newColorOrKey] or curColor
+            else
+                colorKey = nil
+                curColor = newColorOrKey or curColor
+            end
+            for _, f in ipairs(fills) do
+                if f and f.Parent then f.BackgroundColor3 = curColor end
+            end
+            for _, s in ipairs(strokes) do
+                if s and s.Parent then s.Color = curColor end
+            end
+        end
+
+        function handle.setIcon(newName)
+            iconName = newName
+            build(newName)
+        end
+
+        Themes.OnChange(function()
+            if colorKey and C[colorKey] then
+                curColor = C[colorKey]
+                for _, f in ipairs(fills) do
+                    if f and f.Parent then f.BackgroundColor3 = curColor end
+                end
+                for _, s in ipairs(strokes) do
+                    if s and s.Parent then s.Color = curColor end
+                end
+            end
+        end)
+
+        return handle
+    end
+
+    return Icons
 end
 
 __modules["ui/overlay"] = function()
@@ -4874,14 +5822,64 @@ __modules["ui/overlay"] = function()
         end
     end
 
+    -- ── Watermark Bar (External Style HUD) ───────────────────────────
+    local WMRoot = mkF(Env.SG, UDim2.new(0, 0, 0, 28), UDim2.new(0, 16, 0, 14), "OverlayBg", "BstlarWatermark", 43)
+    WMRoot.BackgroundTransparency = 0.14
+    WMRoot.AutomaticSize = Enum.AutomaticSize.X
+    WMRoot.Visible = false
+    rnd(WMRoot, 8)
+    strk(WMRoot, "WinEdge", 1.2)
+
+    local WMStrip = mkF(WMRoot, UDim2.new(1, 0, 0, 2), UDim2.new(0, 0, 0, 0), "AccentBrt", "WMStrip", 44)
+    local WMLbl = mkL(WMRoot, "BstlarGui v1.2  |  -- FPS  |  -- ms", UDim2.new(0, 0, 1, 0), UDim2.new(0, 0, 0, 1), "Text", 11, FK.Bold, "WMLbl", Enum.TextXAlignment.Center, 44)
+    WMLbl.AutomaticSize = Enum.AutomaticSize.X
+    local wmPad = Instance.new("UIPadding", WMLbl)
+    wmPad.PaddingLeft = UDim.new(0, 12)
+    wmPad.PaddingRight = UDim.new(0, 12)
+
+    local wmEnabled = false
+    local wmConn = nil
+    local wmFpsCount = 0
+    local wmLastTick = tick()
+
+    function Overlay.SetWatermarkEnabled(on)
+        wmEnabled = on == true
+        WMRoot.Visible = wmEnabled
+        if wmEnabled and not wmConn then
+            wmFpsCount = 0
+            wmLastTick = tick()
+            wmConn = RUN.RenderStepped:Connect(function()
+                if not wmEnabled or Env.IsUnloaded() then return end
+                wmFpsCount = wmFpsCount + 1
+                local now = tick()
+                if now - wmLastTick >= 0.5 then
+                    local fps = math.floor(wmFpsCount / (now - wmLastTick) + 0.5)
+                    wmFpsCount = 0
+                    wmLastTick = now
+                    local pingMs = 0
+                    pcall(function()
+                        pingMs = math.floor(Env.Stats.Network.ServerStatsItem["Data Ping"]:GetValue())
+                    end)
+                    local clock = os.date("%H:%M:%S")
+                    WMLbl.Text = string.format("BstlarGui v1.2  |  %d FPS  |  %d ms  |  %s", fps, pingMs, clock)
+                end
+            end)
+        elseif not wmEnabled and wmConn then
+            wmConn:Disconnect()
+            wmConn = nil
+        end
+    end
+
     Themes.OnChange(function(_, glassAlpha)
         Root.BackgroundTransparency   = math.clamp(0.14 + (glassAlpha or 0) * 0.4, 0.08, 0.45)
         KSRoot.BackgroundTransparency = math.clamp(0.22 + (glassAlpha or 0) * 0.35, 0.1, 0.5)
+        WMRoot.BackgroundTransparency = math.clamp(0.14 + (glassAlpha or 0) * 0.4, 0.08, 0.45)
     end)
 
     Env.OnUnload(function()
         if telemConn then telemConn:Disconnect(); telemConn = nil end
         if ksConn    then ksConn:Disconnect();    ksConn    = nil end
+        if wmConn    then wmConn:Disconnect();    wmConn    = nil end
     end)
 
     return Overlay
@@ -6198,6 +7196,7 @@ __modules["ui/window"] = function()
     local Env        = __require("core/env")
     local Themes     = __require("ui/themes")
     local Primitives = __require("ui/primitives")
+    local Icons      = __require("ui/icons")
     local Components = __require("ui/components")
 
     local UIS  = Env.UIS
@@ -6285,14 +7284,14 @@ __modules["ui/window"] = function()
     local Bdg = mkF(TBar, UDim2.new(0, 52, 0, 22), UDim2.new(0, 152, 0.5, -11), "TabActive", "Badge", 13)
     rnd(Bdg, 11)
     strk(Bdg, "AccentMid", 1)
-    mkL(Bdg, "v1.0", UDim2.new(1, 0, 1, 0), nil, "AccentBrt", 11, FK.Black, "BdgTxt", Enum.TextXAlignment.Center, 14)
+    mkL(Bdg, "v1.2", UDim2.new(1, 0, 1, 0), nil, "AccentBrt", 11, FK.Black, "BdgTxt", Enum.TextXAlignment.Center, 14)
 
     -- ── Search Bar in Title Bar ──────────────────────────────────────
     local SearchWrap = mkF(TBar, UDim2.new(0, 210, 0, 30), UDim2.new(1, -296, 0.5, -15), "InputBg", "SearchWrap", 13)
     rnd(SearchWrap, 8)
     local searchStroke = strk(SearchWrap, "Border", 1)
 
-    mkL(SearchWrap, "🔍", UDim2.new(0, 22, 1, 0), UDim2.new(0, 6, 0, 0), "TextDim", 13, FK.Bold, "SearchIco", Enum.TextXAlignment.Center, 14)
+    Icons.Create(SearchWrap, "search", 14, UDim2.new(0, 8, 0.5, -7), "TextDim", 14)
 
     local SearchBox = Instance.new("TextBox")
     SearchBox.Name = "SearchBox"
@@ -6310,35 +7309,33 @@ __modules["ui/window"] = function()
     Themes.Bind(SearchBox, "TextColor3", "Text")
     Themes.Bind(SearchBox, "PlaceholderColor3", "TextDim")
 
-    local ClearSearchBtn = mkB(SearchWrap, "❌", UDim2.new(0, 22, 0, 22), UDim2.new(1, -25, 0.5, -11), "Card", "ClearSearch", 15)
+    local ClearSearchBtn = mkB(SearchWrap, "", UDim2.new(0, 22, 0, 22), UDim2.new(1, -25, 0.5, -11), "Card", "ClearSearch", 15)
     ClearSearchBtn.BackgroundTransparency = 1
-    ClearSearchBtn.TextSize = 11
-    ClearSearchBtn.Font = FK.Bold
     ClearSearchBtn.Visible = false
-    Themes.Bind(ClearSearchBtn, "TextColor3", "TextSub")
+    Icons.Create(ClearSearchBtn, "close", 10, UDim2.new(0.5, -5, 0.5, -5), "TextSub", 16)
 
     -- Window Control Buttons
-    local function ctrlBtn(ico, rOff, isClose)
-        local b = mkB(TBar, ico,
+    local function ctrlBtn(iconName, rOff, isClose)
+        local b = mkB(TBar, "",
             UDim2.new(0, 28, 0, 28),
             UDim2.new(1, -rOff, 0.5, -14),
             "Card", isClose and "BClose" or "BMin", 13)
         rnd(b, 8)
         strk(b, "Border", 1)
-        Themes.Bind(b, "TextColor3", "TextSub")
-        b.TextSize = isClose and 12 or 12
-        b.Font = FK.Bold
+        local ico = Icons.Create(b, iconName, 11, UDim2.new(0.5, -5.5, 0.5, -5.5), "TextSub", 14)
 
         b.MouseEnter:Connect(function()
-            tw(b, { BackgroundColor3 = isClose and C.Danger or C.CardHov, TextColor3 = isClose and C.White or C.Text }, 0.12)
+            tw(b, { BackgroundColor3 = isClose and C.Danger or C.CardHov }, 0.12)
+            ico.setColor(isClose and C.White or C.Text)
         end)
         b.MouseLeave:Connect(function()
-            tw(b, { BackgroundColor3 = C.Card, TextColor3 = C.TextSub }, 0.12)
+            tw(b, { BackgroundColor3 = C.Card }, 0.12)
+            ico.setColor("TextSub")
         end)
         return b
     end
-    local BClose = ctrlBtn("❌", 40, true)
-    local BMin   = ctrlBtn("➖", 74, false)
+    local BClose = ctrlBtn("close", 40, true)
+    local BMin   = ctrlBtn("minimize", 74, false)
 
     -- ── Sidebar ──────────────────────────────────────────────────────
     local Sidebar = mkF(Win,
@@ -6417,11 +7414,9 @@ __modules["ui/window"] = function()
     SearchEmpty.Visible = false
 
     -- ── Resize Grip (Bottom-Right) ───────────────────────────────────
-    local ResizeGrip = mkB(Win, "📐", UDim2.new(0, 18, 0, 18), UDim2.new(1, -18, 1, -18), "BodyBg", "ResizeGrip", 30)
+    local ResizeGrip = mkB(Win, "", UDim2.new(0, 18, 0, 18), UDim2.new(1, -18, 1, -18), "BodyBg", "ResizeGrip", 30)
     ResizeGrip.BackgroundTransparency = 1
-    ResizeGrip.TextSize = 12
-    ResizeGrip.Font = FK.Bold
-    Themes.Bind(ResizeGrip, "TextColor3", "TextDim")
+    Icons.Create(ResizeGrip, "resize", 12, UDim2.new(0.5, -6, 0.5, -6), "TextDim", 31)
 
     -- ── Tab & Group System ───────────────────────────────────────────
     local Pages        = {}
@@ -6450,9 +7445,18 @@ __modules["ui/window"] = function()
         rnd(AccBar, 2)
         AccBar.BackgroundTransparency = 1
 
-        local TIco = mkL(TBtn, iconTxt or "🔹",
-            UDim2.new(0, 24, 1, 0), UDim2.new(0, 10, 0, 0),
-            "TextSub", 14, FK.Bold, "TIco", Enum.TextXAlignment.Center, 15)
+        local setIconColor
+        if not iconTxt or Icons.Has(iconTxt) then
+            local vecIco = Icons.Create(TBtn, iconTxt or "default", 15, UDim2.new(0, 13, 0.5, -7.5), "TextSub", 15)
+            setIconColor = vecIco.setColor
+        else
+            local TIco = mkL(TBtn, iconTxt,
+                UDim2.new(0, 24, 1, 0), UDim2.new(0, 10, 0, 0),
+                "TextSub", 14, FK.Bold, "TIco", Enum.TextXAlignment.Center, 15)
+            setIconColor = function(colKeyOrCol)
+                TIco.TextColor3 = type(colKeyOrCol) == "string" and (C[colKeyOrCol] or C.TextSub) or colKeyOrCol
+            end
+        end
         local TLbl = mkL(TBtn, labelTxt,
             UDim2.new(1, -40, 1, 0), UDim2.new(0, 36, 0, 0),
             "TextSub", 12, FK.Bold, "TLbl", Enum.TextXAlignment.Left, 15)
@@ -6484,18 +7488,18 @@ __modules["ui/window"] = function()
             if activeTabRef then
                 tw(activeTabRef.btn, { BackgroundTransparency = 1 }, 0.14)
                 tw(activeTabRef.stroke, { Transparency = 1 }, 0.14)
-                activeTabRef.ico.TextColor3 = C.TextSub
+                activeTabRef.setIconColor("TextSub")
                 activeTabRef.lbl.TextColor3 = C.TextSub
                 tw(activeTabRef.bar, { BackgroundTransparency = 1 }, 0.12)
                 activeTabRef.page.Visible = false
             end
             tw(TBtn, { BackgroundColor3 = C.TabActive, BackgroundTransparency = 0 }, 0.16)
             tw(btnStroke, { Color = C.BorderHov, Transparency = 0.2 }, 0.16)
-            TIco.TextColor3 = C.AccentBrt
+            setIconColor("AccentBrt")
             TLbl.TextColor3 = C.Text
             tw(AccBar, { BackgroundTransparency = 0 }, 0.16)
             Page.Visible = true
-            activeTabRef = { btn = TBtn, stroke = btnStroke, ico = TIco, lbl = TLbl, bar = AccBar, page = Page }
+            activeTabRef = { btn = TBtn, stroke = btnStroke, setIconColor = setIconColor, lbl = TLbl, bar = AccBar, page = Page }
         end
 
         TBtn.MouseButton1Click:Connect(activate)
@@ -6525,9 +7529,7 @@ __modules["ui/window"] = function()
             UDim2.new(1, -24, 1, 0), UDim2.new(0, 8, 0, 0),
             "TextDim", 10, FK.Black, "GLbl", Enum.TextXAlignment.Left, 15)
 
-        local GChev = mkL(GHead, "🔽",
-            UDim2.new(0, 18, 1, 0), UDim2.new(1, -20, 0, 0),
-            "TextDim", 11, FK.Bold, "GChev", Enum.TextXAlignment.Center, 15)
+        local GChev = Icons.Create(GHead, "chevron_down", 10, UDim2.new(1, -18, 0.5, -5), "TextDim", 15)
 
         tabOrder = tabOrder + 1
         local GBody = mkF(TabCont, UDim2.new(1, 0, 0, 0), nil, "SideBG", "GBody_" .. label, 14)
@@ -6554,12 +7556,12 @@ __modules["ui/window"] = function()
         GHead.MouseButton1Click:Connect(function()
             isOpen = not isOpen
             if isOpen then
-                GChev.Text = "🔽"
+                GChev.setIcon("chevron_down")
                 GBody.Visible = true
                 tw(GBody, { Size = UDim2.new(1, 0, 0, fullH) }, 0.22, Enum.EasingStyle.Quint)
                 tw(GLbl, { TextColor3 = C.TextSub }, 0.14)
             else
-                GChev.Text = "🔸"
+                GChev.setIcon("chevron_right")
                 tw(GBody, { Size = UDim2.new(1, 0, 0, 0) }, 0.2, Enum.EasingStyle.Quint)
                 tw(GLbl, { TextColor3 = C.TextDim }, 0.14)
                 task.delay(0.21, function()
@@ -6835,7 +7837,7 @@ __modules["ui/window"] = function()
 
         if activeTabRef then
             activeTabRef.btn.BackgroundColor3 = col.TabActive
-            activeTabRef.ico.TextColor3 = col.AccentBrt
+            activeTabRef.setIconColor("AccentBrt")
             activeTabRef.lbl.TextColor3 = col.Text
             activeTabRef.stroke.Color = col.BorderHov
         end
@@ -6913,29 +7915,29 @@ __modules["main"] = function()
     local Teleport   = __require("features/teleport")
     local Extras     = __require("features/extras")
 
-    -- Sidebar Groups & Tabs (using Roblox Twemoji-safe emojis)
+    -- Sidebar Groups & Tabs (Roblox-native vector icons)
     local addGeneral  = Window.MakeGroup("General")
-    local actHome,      homeScroll      = addGeneral("🏠", "Home")
-    local actMovement,  movementScroll  = addGeneral("⚡", "Movement")
-    local actCharacter, characterScroll = addGeneral("👤", "Character")
+    local actHome,      homeScroll      = addGeneral("home", "Home")
+    local actMovement,  movementScroll  = addGeneral("movement", "Movement")
+    local actCharacter, characterScroll = addGeneral("character", "Character")
 
     local addCombat   = Window.MakeGroup("Combat & Visuals")
-    local actVisuals,   visualsScroll   = addCombat("👀", "Visuals")
-    local actCamera,    cameraScroll    = addCombat("📷", "Camera & FX")
-    local actCombat,    combatScroll    = addCombat("🎯", "Combat")
-    local actTeleport,  teleportScroll  = addCombat("🚀", "Teleport")
+    local actVisuals,   visualsScroll   = addCombat("visuals", "Visuals")
+    local actCamera,    cameraScroll    = addCombat("camera", "Camera & FX")
+    local actCombat,    combatScroll    = addCombat("combat", "Combat")
+    local actTeleport,  teleportScroll  = addCombat("teleport", "Teleport")
 
     local addSystem   = Window.MakeGroup("System")
-    local actOverlays,  overlaysScroll  = addSystem("📊", "Overlays")
-    local actThemes,    themesScroll    = addSystem("🎨", "Themes")
-    local actSettings,  settingsScroll  = addSystem("🔧", "Settings")
+    local actOverlays,  overlaysScroll  = addSystem("overlays", "Overlays")
+    local actThemes,    themesScroll    = addSystem("themes", "Themes")
+    local actSettings,  settingsScroll  = addSystem("settings", "Settings")
 
     -- Activate Home tab by default
     actHome()
 
     -- Home / Overview Page
     Components.Banner(homeScroll,
-        "BstlarGui v1.1",
+        "BstlarGui v1.2",
         "Press RightShift to toggle visibility, Ctrl+F to search any feature, or click any [-] chip to bind a toggle hotkey.",
         { Tone = "AccentBrt" })
 
@@ -6943,8 +7945,11 @@ __modules["main"] = function()
     Components.StatsCard(homeScroll)
 
     Components.Section(homeScroll, "Quick Navigation")
-    Components.Button(homeScroll, "Visuals & 2D Radar", "Open Highlight ESP, 2D Boxes, Tracers, Radar HUD, and Crosshair.", "Visuals", function()
+    Components.Button(homeScroll, "Visuals & 2D Overlay", "Open Corner/Full 2D Boxes, Health Bars, Held Tool tags, Radar HUD, and Crosshair.", "Visuals", function()
         actVisuals()
+    end)
+    Components.Button(homeScroll, "Aimbot, Triggerbot & Hitbox", "Open Mouse/Camera Aimbot, Velocity Prediction, Triggerbot, and Hitbox Expander.", "Combat", function()
+        actCombat()
     end)
     Components.Button(homeScroll, "Camera, Target HUD & FX", "Open FreeCam, FOV Changer, Target Inspector, Bloom, and Self Chams.", "Camera", function()
         actCamera()
@@ -6977,7 +7982,7 @@ __modules["main"] = function()
 
     -- Startup toast
     task.defer(function()
-        Toast.Notify("BstlarGui v1.1", "Loaded cleanly. Press RightShift to toggle.", "success", 3.5)
+        Toast.Notify("BstlarGui v1.2", "Loaded cleanly. Press RightShift to toggle.", "success", 3.5)
     end)
 
     -- Public API
